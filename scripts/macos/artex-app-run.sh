@@ -10,7 +10,7 @@
 # What it does:
 #   1. If the backend port is already listening, just open the UI and exit.
 #   2. Make sure the PostgreSQL dev container is up.
-#   3. exec the built binary with the embedded frontend.
+#   3. exec the built binary with the embedded frontend and open the UI once ready.
 #
 # Environment overrides:
 #   ARTEX_ROOT              repo root (default: two levels above this script)
@@ -46,12 +46,29 @@ notify() {
 }
 
 port_busy() {
-  lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
+  nc -z -G 1 127.0.0.1 "$1" >/dev/null 2>&1
 }
 
 open_ui() {
   [ "${ARTEX_APP_NO_BROWSER:-0}" = "1" ] && return 0
   open "$UI_URL" >/dev/null 2>&1 || true
+}
+
+open_ui_when_ready() {
+  local pid="$1" i=0
+  while [ "$i" -lt 60 ]; do
+    if port_busy "$BACKEND_PORT"; then
+      open_ui
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      notify "ARTEX failed to start. Check the log at $LOG_FILE." stop
+      return 1
+    fi
+    sleep 0.5
+    i=$((i + 1))
+  done
+  return 0
 }
 
 # Bring up the PostgreSQL dev container. Idempotent: reuse running, start
@@ -96,7 +113,7 @@ main() {
 
   # Finder-launched apps inherit a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin),
   # which does not include Homebrew or Docker Desktop's CLI. Add the usual
-  # locations so docker/lsof resolve the same way they do in a login shell.
+  # locations so docker resolves the same way it does in a login shell.
   case ":$PATH:" in
   *":/opt/homebrew/bin:"*) ;;
   *) PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" ;;
@@ -135,6 +152,9 @@ main() {
   export ARTEX_PG_DSN="postgres://artex:artex@127.0.0.1:${PG_PORT}/artex?sslmode=disable"
 
   msg "starting ARTEX ($BINARY) on :$BACKEND_PORT — logging to $LOG_FILE"
+  if [ "${ARTEX_APP_NO_BROWSER:-0}" != "1" ]; then
+    open_ui_when_ready "$$" </dev/null >/dev/null 2>&1 &
+  fi
   # exec keeps this process image's identity, so TCC attributes Full Disk Access
   # to ARTEX.app rather than to this script's shell.
   exec "$BINARY" -addr "127.0.0.1:$BACKEND_PORT" -proxy "127.0.0.1:$PROXY_PORT" \
