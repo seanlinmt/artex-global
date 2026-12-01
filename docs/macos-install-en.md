@@ -20,8 +20,9 @@ prevented ARTEX from reading those paths:
    is not a user-facing app and is never prompted. Even `sudo` did not help: TCC
    evaluates the responsible process, not the effective UID.
 
-The fix is a stable, signed binary at a fixed path, launched with no shell in
-between, plus a one-time Full Disk Access grant you approve in System Settings.
+The fix is a stable, signed binary and app wrapper at fixed paths, with no shell
+in `artex`'s process tree, plus a one-time Full Disk Access grant you approve in
+System Settings.
 
 ---
 
@@ -30,15 +31,16 @@ between, plus a one-time Full Disk Access grant you approve in System Settings.
 | Path | Purpose |
 |---|---|
 | `<repo>/artex` | The single binary with the frontend embedded (`-tags embedui`) |
-| `/Applications/ARTEX.app` | Thin signed shim that `exec`s the runtime script |
-| `<repo>/scripts/macos/artex-app-run.sh` | Ensures PostgreSQL is up, then `exec`s the binary |
+| `/Applications/ARTEX.app` | Signed Cocoa wrapper (`scripts/macos/launcher.m`) that owns the Dock icon, reopen, and Quit, and spawns `<repo>/artex` directly |
+| `<repo>/scripts/macos/artex-app-run.sh` | Ensures PostgreSQL is up (`--ensure-pg` for the app, or standalone launcher from Terminal) |
 | `<repo>/scripts/macos/rebuild-artex.sh` | Rebuilds and re-signs after an update |
-| `<repo>/scripts/macos/install-launcher.sh` | Builds/signs/installs the app bundle |
+| `<repo>/scripts/macos/install-launcher.sh` | Compiles, signs, and installs the app bundle |
 
-`artex-app-run.sh` uses `exec` at every hop. This is deliberate and must not be
-changed to a `Terminal`-based launch: it keeps the process identity of
-`ARTEX.app`, so TCC attributes file access to the app (and its signed binary)
-rather than to a shell that macOS auto-denies.
+`ARTEX.app` spawns `<repo>/artex` directly via `NSTask` (never through a bash
+or Terminal hop), so macOS TCC never sees a bare shell in `artex`'s process
+ancestry and never auto-denies file reads. Clicking `ARTEX.app` while it is
+already running re-opens the web UI, and `⌘Q` / Dock Quit sends `SIGTERM` to
+shut `artex` down cleanly.
 
 The binary stays at the repository root because ARTEX resolves `data/`,
 `skills/`, `config.json` and `jwt.key` relative to its own executable directory
@@ -78,18 +80,13 @@ Moving the binary elsewhere would silently relocate all runtime state.
    hand:
 
    - Open **System Settings → Privacy & Security → Full Disk Access**.
-   - Click **+**, then press <kbd>⌘</kbd><kbd>⇧</kbd><kbd>G</kbd> and paste the
-     absolute path to the binary:
+   - Click **+**, select `/Applications/ARTEX.app`, and toggle it on.
 
-     ```
-     /path/to/artex-global/artex
-     ```
-
-   - Toggle it on.
-
-   Add the **binary**, not the `.app` bundle: the binary is what performs the
-   reads. If you also see `/opt/homebrew/Cellar/bash/…/bin/bash` listed, enable it
-   too — that clears the inherited policy deny for any remaining shell hops.
+   Because `/Applications/ARTEX.app` spawns `<repo>/artex` directly, macOS TCC
+   attributes file reads to `ARTEX.app` as the responsible process (signed with
+   `org.clearpixels.artex.launcher`). If you also run `./scripts/macos/artex-app-run.sh`
+   directly from a terminal, press <kbd>⌘</kbd><kbd>⇧</kbd><kbd>G</kbd> and add
+   `/path/to/artex-global/artex` as well.
 
 4. **Launch** with `open /Applications/ARTEX.app`, or from a terminal:
 
@@ -106,15 +103,19 @@ Moving the binary elsewhere would silently relocate all runtime state.
    ```
 
    A number (not "authorization denied") means Full Disk Access is working. If it
-   still fails, confirm the running process is the signed binary:
+   still fails, confirm the process tree is `ARTEX.app` → `artex` and both are
+   Developer ID signed:
 
    ```bash
-   pgrep -f 'artex-global/artex'          # should print a PID
-   codesign -dv "$(pgrep -f 'artex-global/artex' | head -1)" 2>&1 | head -5
+   PID=$(pgrep -f 'artex-global/artex' | head -1)
+   ps -p "$PID" -o pid=,ppid=,comm=
+   codesign -dv /Applications/ARTEX.app 2>&1 | head -5
+   codesign -dv /path/to/artex-global/artex 2>&1 | head -5
    ```
 
-   `Identifier=org.clearpixels.artex` and a Developer ID authority mean TCC will
-   match your grant.
+   `Identifier=org.clearpixels.artex.launcher` on the app bundle and
+   `Identifier=org.clearpixels.artex` on the binary with a Developer ID authority
+   mean TCC will match your grant across rebuilds.
 
 ---
 
@@ -188,16 +189,17 @@ sudo log show --last 5m --predicate 'subsystem == "com.apple.TCC"' --style compa
 ```
 
 If `responsible_path` names a shell (`/bin/bash`, homebrew bash) rather than
-`/path/to/artex-global/artex`, something in the launch chain is still using a
-shell instead of `exec`. Confirm the process tree:
+`/Applications/ARTEX.app` (or `/path/to/artex-global/artex` when run standalone),
+something in the launch chain went through a shell. Confirm the process tree:
 
 ```bash
 PID=$(pgrep -f 'artex-global/artex' | head -1)
 ps -p "$PID" -o pid=,ppid=,comm=
 ```
 
-PPID should be `1` (launched by launchd via the app). If it is a shell PID, the
-app bundle or runtime script is not using `exec`.
+PPID should be the `ARTEX.app/Contents/MacOS/launcher` PID (or `1` when launched
+standalone via `artex-app-run.sh`), never a shell PID. Also ensure
+`/Applications/ARTEX.app` is enabled in Full Disk Access.
 
 **The app opens but the UI is unreachable.**
 Check the log, which the runtime script writes:

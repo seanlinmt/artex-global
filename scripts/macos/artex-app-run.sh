@@ -120,6 +120,11 @@ main() {
   esac
   export PATH
 
+  if [ "${1:-}" = "--ensure-pg" ]; then
+    ensure_pg
+    return $?
+  fi
+
   # A stack is already up (this app, or a dev stack on the same port): just
   # surface the UI instead of starting a second one.
   if port_busy "$BACKEND_PORT"; then
